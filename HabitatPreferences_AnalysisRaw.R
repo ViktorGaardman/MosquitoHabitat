@@ -15,7 +15,7 @@ options(contrasts = c("contr.sum", "contr.poly"))
 #Presence absence models all fail to converge
 #Switching to abundance conditional on instar instead
 
-vg_df <- read.csv("VGPonds_24-26.csv", sep = ";")
+vg_df <- read.csv("VGPonds_24-26_ALL.csv", sep = ";")
 vg_df <- vg_df |> 
   filter(!is.na(PondID))
 vg_clean <- vg_df |> 
@@ -27,6 +27,224 @@ vg_clean <- vg_df |>
   mutate(
     Elevation = "NA"
   )
+
+#First analysis: How does mosquito density change across the season,
+#and how does that relate to the appearance of predators?
+#Are the ponds with highest initial densities the ones with highest survival?
+
+#1. Remove 2026 data
+#3. Filter out the ones that do not have sampling rounds for both dates
+df_change <- vg_clean |> 
+  filter(!Year == "2026") |> 
+  filter(!is.na(Larval_count))
+
+#3. Make a column for sampling round
+df_change <- df_change |> 
+  mutate(SamplingRound = case_when(
+    row_number() %in% 1:34 ~ 1,
+    row_number() %in% 35:68 ~ 2,
+    row_number() %in% 69:95 ~ 1,
+    row_number() %in% 96:114 ~ 2
+  )
+  )
+
+#4.Make predators into pres-abs factors
+df_change$Predators <- as.factor(ifelse(df_change$Predators > 0, 1, 0))
+
+df_change <- df_change |>
+  group_by(Year, PondID) |>
+  mutate(Predator_change = case_when(
+ #   SamplingRound == 1 ~ NA_character_,
+    all(Predators == 0) ~ "Absent",
+    all(Predators == 1)  ~ "Present",
+    Predators[SamplingRound == 1][1] == 0 &
+      Predators[SamplingRound == 2][1] == 1 ~ NA_character_,
+    Predators[SamplingRound == 1][1] == 1 &
+      Predators[SamplingRound == 2][1] == 0 ~ "Present"
+  )) |>
+  ungroup()
+
+#4. Repeat for larval count
+df_change <- df_change |>
+  group_by(Year, PondID) |>
+  mutate(
+    Larval_change_prop = if_else(
+      SamplingRound == 2,
+      (Larval_count - Larval_count[SamplingRound == 1][1]) /
+        Larval_count[SamplingRound == 1][1],
+      NA_real_
+    )
+  ) |>
+  ungroup() 
+
+predplot <- df_change |> 
+  filter(!is.na(Predator_change))
+
+
+predplot_p <- predplot |> 
+  filter(!is.na(Larval_change_prop)) 
+
+#5. raw plot of density changes, one plot for with pred constantly, 
+#one with pred appeared, one without
+ggplot(predplot, aes(
+  y = Larval_count,
+  x = SamplingRound,
+  color = Predator_change,
+  group = Predator_change
+)) +
+  geom_point(alpha = 0.3) +
+  stat_summary(fun = mean, geom = "line", linewidth = 1) +
+  stat_summary(fun = mean, geom = "point", size = 3) +
+  stat_summary(fun.data = mean_cl_normal, geom = "errorbar",
+               width = 0.1)
+
+ggplot(predplot_p, aes(y = Larval_change_prop, x = Predator_change)) +
+  geom_jitter(height = 0.01, width = 0.1)
+
+#6. Model of change in abundance against environmental factors
+#add pupae for now, go back and check for emergence traps to see if
+#we always found pupae before things started to fly
+
+df_model <- df_change |>
+  group_by(Year, PondID) |>
+  filter(
+    n() == 2,
+    all(c(1, 2) %in% SamplingRound)
+  ) |>
+  summarise(
+    Larval_T1 = Larval_count[SamplingRound == 1],
+    Larval_T2 = Larval_count[SamplingRound == 2],
+    Predator_change = Predator_change[SamplingRound == 2],
+    Area = first(Area),
+    Average_depth = first(Average_depth),
+    Vegetation_cover = first(Vegetation_cover),
+    pH = first(pH),
+    Conductivity = first(Conductivity),
+    Bottom = first(Bottom),
+    .groups = "drop"
+  ) |>
+  mutate(
+    Larval_LRR = log((Larval_T2 + 1) / (Larval_T1 + 1))
+  )
+
+ggplot(df_model, aes(x = Larval_T1, y = Larval_LRR)) + 
+  geom_point()
+
+mod_LRR <- glmmTMB(
+  Larval_LRR ~ Predator_change +
+    Larval_T1 + 
+    log(Area) +
+    Average_depth +
+    Vegetation_cover +
+    pH +
+    Conductivity +
+    Bottom,
+  data = df_model,
+  family = gaussian()
+)
+
+mod_LRR2 <- glmmTMB(
+  Larval_LRR ~ 
+    as.factor(Predator_change) +
+    Larval_T1 + 
+    Area +
+    Average_depth +
+    Vegetation_cover +
+    pH +
+    Conductivity +
+    Bottom,
+  data = df_model,
+  family = gaussian()
+)
+
+AIC(mod_LRR, mod_LRR2)
+
+car::Anova(mod_LRR2, type = '2')
+
+# Simulate residuals
+res <- simulateResiduals(mod_LRR, n = 1000)
+
+# Diagnostic plots
+plot(res)
+testUniformity(res)
+testDispersion(res)
+testZeroInflation(res)
+testOutliers(res)
+
+#Check collinearity
+performance::check_collinearity(mod_LRR)
+
+
+#Plot predictions
+pred_veg_LRR <- emmeans(
+  mod_LRR,
+  ~ Vegetation_cover,
+  at = list(
+    Vegetation_cover = seq(
+      min(df_model$Vegetation_cover, na.rm = TRUE),
+      max(df_model$Vegetation_cover, na.rm = TRUE),
+      length.out = 100
+    )
+  ),
+  type = "response",
+  weights = "proportional"
+) |> 
+  as.data.frame()
+
+ggplot(pred_veg_LRR,
+                          aes(x = Vegetation_cover, y = emmean)) +
+  geom_line() +
+  geom_jitter(data = df_model,
+              aes(x = Vegetation_cover,
+                  y= Larval_LRR)
+  ) +
+  geom_ribbon(
+    aes(ymin = lower.CL, ymax = upper.CL),
+    alpha = 0.2
+  ) +
+  labs(
+    x = "Vegetation cover",
+    y = "Predicted change in abundance"
+  ) +
+  theme_classic()+
+  theme(
+    axis.text = element_text(size = 14),
+    axis.title = element_text(size = 16)
+  )
+
+pred_pred_LRR <- emmeans(
+  mod_LRR,
+  ~ Predator_change,
+  type = "response",
+  weights = "proportional"
+) |> 
+  as.data.frame()
+
+
+ggplot(pred_pred_LRR, aes(x = Predator_change, y = emmean)) +
+  geom_point(size = 3) +
+  geom_point(
+    data = df_model,
+    aes(x = Predator_change, y = Larval_LRR),
+    inherit.aes = FALSE,
+    alpha = 0.4
+  ) +
+  geom_errorbar(
+    aes(ymin = lower.CL, ymax = upper.CL),
+    width = 0.2
+  ) +
+  labs(
+    x = "Predator presence",
+    y = "Predicted change in abundance"
+  ) +
+  scale_x_discrete(na.translate = FALSE) +
+  theme_classic() +
+  theme(
+    axis.text = element_text(size =14),
+    axis.title = element_text(size = 16)
+  )
+
+
 
 ecomos_df <- read.csv("ECOMOS_VG.csv", sep = ";")
 ecomos_clean <- ecomos_df |> 
@@ -45,9 +263,13 @@ df$Predators <- as.factor(ifelse(df$Predators > 0, 1, 0))
 df_clean <- df |> 
   mutate(
     Majority_instar = fct_recode(
-      Majority_instar,"P" = "4 and P"
+      Majority_instar,
+      "P" = "4 and P",
+      "2" = "3"
     )
   )
+
+levels(df_clean$Majority_instar)
 
 #look at data spread
 # Select numeric variables
@@ -84,7 +306,7 @@ mod1 <- glmmTMB(Larval_count ~ Area +
                   Predators +
                   Vegetation_cover +
                   pH +
-                  log(Conductivity) +
+                  Conductivity +
                   Bottom +
                   Majority_instar +  
                   Year +
@@ -113,48 +335,6 @@ mod2 <- glmmTMB(Larval_count ~
 AIC(mod1, mod2)
 
 car::Anova(mod1, type = '3')
-
-#Total model R2
-r2_nakagawa(mod1)
-
-#Relative contribution of each variable
-
-vars <- c(
-  "Area",
-  "Average_depth",
-  "Predators",
-  "Vegetation_cover",
-  "pH",
-  "log(Conductivity)",
-  "Bottom",
-  "Majority_instar",
-  "Year",
-  "DOY"
-)
-
-r2_full <- r2_nakagawa(mod1)$R2_marginal
-
-r2_results <- map_dfr(vars, function(v) {
-  
-  mod_reduced <- update(
-    mod1,
-    formula = as.formula(paste(". ~ . -", v))
-  )
-  
-  r2_reduced <- r2_nakagawa(mod_reduced)$R2_marginal
-  
-  tibble(
-    Variable = v,
-    Part_R2 = r2_full - r2_reduced
-  )
-})
-
-r2_results
-
-#Vegetation cover 5.4%
-#Predators 2.3%
-#Majority instar 24%
-#Bottom 4.2%
 
 # Simulate residuals
 res <- simulateResiduals(mod1, n = 1000)
@@ -197,7 +377,15 @@ pred_veg_plot_m <- ggplot(pred_veg,
     aes(ymin = asymp.LCL, ymax = asymp.UCL),
     alpha = 0.2
   ) +
-  theme_classic()
+  labs(
+    x = "Vegetation cover",
+    y = "Predicted larval abundance"
+  ) +
+  theme_classic()+
+  theme(
+    axis.text = element_text(size = 14),
+    axis.title = element_text(size = 16)
+  )
 
 ggsave(pred_veg_plot_m, filename = "mosquito_vegetation.png",
        dpi = 300, height = 6, width = 8)
@@ -208,9 +396,29 @@ pred_predators <- emmeans(
   ~ Predators,
   type = "response",
   weights = "proportional"
-)
+) |> 
+  as.data.frame()
 
-plot(pred_predators)
+
+pred_predator_plot <- ggplot(pred_predators, aes(x = Predators, y = response)) +
+  geom_point(size = 3) +
+  geom_errorbar(
+    aes(ymin = asymp.LCL, ymax = asymp.UCL),
+    width = 0.2
+  ) +
+  labs(
+    x = "Predator presence",
+    y = "Predicted larval abundance"
+  ) +
+  theme_classic() +
+  theme(
+    axis.text = element_text(size =14),
+    axis.title = element_text(size = 16)
+  )
+
+ggsave(pred_predator_plot, filename = "mosquito_predator.png",
+       dpi = 300, height = 6, width = 8)
+
 
 pred_bottom <- emmeans(
   mod1,
@@ -230,7 +438,11 @@ pred_bottom_plot <- ggplot(pred_bottom, aes(x = Bottom, y = response)) +
     x = "Bottom type",
     y = "Predicted larval abundance"
   ) +
-  theme_classic()
+  theme_classic()+
+  theme(
+    axis.text = element_text(size =14),
+    axis.title = element_text(size = 16)
+  )
 
 ggsave(pred_bottom_plot, filename = "mosquito_bottom.png",
        dpi = 300, height = 6, width = 8)
@@ -254,7 +466,11 @@ pred_instar_plot <- ggplot(pred_instar, aes(x = Majority_instar, y = response)) 
     x = "Majority instar level",
     y = "Predicted larval abundance"
   ) +
-  theme_classic()
+  theme_classic()+
+  theme(
+    axis.text = element_text(size =14),
+    axis.title = element_text(size = 16)
+  )
 
 ggsave(pred_instar_plot, filename = "mosquito_instar.png",
        dpi = 300, height = 6, width = 8)
@@ -309,42 +525,6 @@ AIC(mod_pred, mod_pred2)
 
 car::Anova(mod_pred, type = '3')
 
-vars <- c(
-  "log(Area)",
-  "Average_depth",
-  "Vegetation_cover",
-  "pH",
-  "log(Conductivity)",
-  "Year",
-  "DOY"
-)
-
-# Full model R2
-r2_full <- unname(r2_mcfadden(mod_pred)[["R2"]])
-
-# Calculate drop-one R2
-r2_results <- map_dfr(vars, function(v) {
-  
-  mod_reduced <- update(
-    mod_pred,
-    as.formula(paste(". ~ . -", v))
-  )
-  
-  r2_reduced <- unname(r2_mcfadden(mod_reduced)[["R2"]])
-  
-  tibble(
-    Variable = v,
-    Delta_R2 = r2_full - r2_reduced
-  )
-})
-
-r2_results <- r2_results |>
-  arrange(desc(Delta_R2))
-
-r2_results
-
-#Area 13%
-#DOY 3%
 
 # Simulate residuals
 res <- simulateResiduals(mod_pred, n = 1000)
@@ -391,7 +571,11 @@ pred_doy_plot <- ggplot(pred_DOY, aes(x = DOY, y = prob)) +
     y = "Probability of presence"
   ) +
   scale_y_continuous(limits = c(0, 1)) +
-  theme_classic()
+  theme_classic()+
+  theme(
+    axis.text = element_text(size =14),
+    axis.title = element_text(size = 16)
+  )
 
 ggsave(pred_doy_plot, filename = "predator_doy.png",
        dpi = 300, height = 6, width = 8)
@@ -413,7 +597,7 @@ pred_area <- emmeans(
 
 pred_area <- as.data.frame(pred_area)
 
-pred_area_pred <- ggplot(pred_area, aes(x = log(Area), y = prob)) +
+pred_area_pred <- ggplot(pred_area, aes(x = Area, y = prob)) +
   geom_ribbon(
     aes(ymin = asymp.LCL, ymax = asymp.UCL),
     alpha = 0.2,
@@ -428,9 +612,13 @@ pred_area_pred <- ggplot(pred_area, aes(x = log(Area), y = prob)) +
     y = "Probability of presence"
   ) +
   scale_y_continuous(limits = c(0, 1)) +
-  theme_classic()
+  theme_classic() +
+  theme(
+    axis.text = element_text(size =14),
+    axis.title = element_text(size = 16)
+  )
 
-ggsave(pred_area_pred, filename = "predator_area.png",
+ggsave(pred_area_pred, filename = "predator_area_log.png",
        dpi = 300, height = 6, width = 8)
 
 #Do they spread from large to smaller ponds over time?
@@ -451,3 +639,40 @@ explore_pred <- ggplot(df_bin, aes(x = DOY, y = Predators)) +
 
 ggsave(explore_pred, filename = "explore_pred.png",
        dpi = 300, height = 6, width = 8)
+
+
+#If we ever want to go back to calculating pseudo-R2
+
+vars <- c(
+  "log(Area)",
+  "Average_depth",
+  "Vegetation_cover",
+  "pH",
+  "log(Conductivity)",
+  "Year",
+  "DOY"
+)
+
+# Full model R2
+r2_full <- unname(r2_mcfadden(mod_pred)[["R2"]])
+
+# Calculate drop-one R2
+r2_results <- map_dfr(vars, function(v) {
+  
+  mod_reduced <- update(
+    mod_pred,
+    as.formula(paste(". ~ . -", v))
+  )
+  
+  r2_reduced <- unname(r2_mcfadden(mod_reduced)[["R2"]])
+  
+  tibble(
+    Variable = v,
+    Delta_R2 = r2_full - r2_reduced
+  )
+})
+
+r2_results <- r2_results |>
+  arrange(desc(Delta_R2))
+
+r2_results
