@@ -114,6 +114,48 @@ AIC(mod1, mod2)
 
 car::Anova(mod1, type = '3')
 
+#Total model R2
+r2_nakagawa(mod1)
+
+#Relative contribution of each variable
+
+vars <- c(
+  "Area",
+  "Average_depth",
+  "Predators",
+  "Vegetation_cover",
+  "pH",
+  "log(Conductivity)",
+  "Bottom",
+  "Majority_instar",
+  "Year",
+  "DOY"
+)
+
+r2_full <- r2_nakagawa(mod1)$R2_marginal
+
+r2_results <- map_dfr(vars, function(v) {
+  
+  mod_reduced <- update(
+    mod1,
+    formula = as.formula(paste(". ~ . -", v))
+  )
+  
+  r2_reduced <- r2_nakagawa(mod_reduced)$R2_marginal
+  
+  tibble(
+    Variable = v,
+    Part_R2 = r2_full - r2_reduced
+  )
+})
+
+r2_results
+
+#Vegetation cover 5.4%
+#Predators 2.3%
+#Majority instar 24%
+#Bottom 4.2%
+
 # Simulate residuals
 res <- simulateResiduals(mod1, n = 1000)
 
@@ -144,7 +186,7 @@ pred_veg <- emmeans(
 
 pred_veg <- as.data.frame(pred_veg)
 
-ggplot(pred_veg,
+pred_veg_plot_m <- ggplot(pred_veg,
        aes(x = Vegetation_cover, y = response)) +
   geom_line() +
   geom_jitter(data = df_clean,
@@ -156,6 +198,10 @@ ggplot(pred_veg,
     alpha = 0.2
   ) +
   theme_classic()
+
+ggsave(pred_veg_plot_m, filename = "mosquito_vegetation.png",
+       dpi = 300, height = 6, width = 8)
+
 
 pred_predators <- emmeans(
   mod1,
@@ -171,18 +217,48 @@ pred_bottom <- emmeans(
   ~ Bottom,
   type = "response",
   weights = "proportional"
-)
+) |> 
+  as.data.frame()
 
-plot(pred_bottom)
+pred_bottom_plot <- ggplot(pred_bottom, aes(x = Bottom, y = response)) +
+  geom_point(size = 3) +
+  geom_errorbar(
+    aes(ymin = asymp.LCL, ymax = asymp.UCL),
+    width = 0.2
+  ) +
+  labs(
+    x = "Bottom type",
+    y = "Predicted larval abundance"
+  ) +
+  theme_classic()
+
+ggsave(pred_bottom_plot, filename = "mosquito_bottom.png",
+       dpi = 300, height = 6, width = 8)
+
 
 pred_instar <- emmeans(
   mod1,
   ~ Majority_instar,
   type = "response",
   weights = "proportional"
-)
+) |> 
+  as.data.frame()
 
-plot(pred_instar)
+pred_instar_plot <- ggplot(pred_instar, aes(x = Majority_instar, y = response)) +
+  geom_point(size = 3) +
+  geom_errorbar(
+    aes(ymin = asymp.LCL, ymax = asymp.UCL),
+    width = 0.2
+  ) +
+  labs(
+    x = "Majority instar level",
+    y = "Predicted larval abundance"
+  ) +
+  theme_classic()
+
+ggsave(pred_instar_plot, filename = "mosquito_instar.png",
+       dpi = 300, height = 6, width = 8)
+
 
 #contrasts
 
@@ -190,6 +266,9 @@ pairs(pred_predators, type = "response")
 
 
 #Let's see what the beetles like
+
+df_pred <- df_clean |> 
+  filter(!is.na(Predators))
 
 ggplot(df_pred, aes(x = Bottom, y = Predators)) +
   geom_jitter(width = 0.2,
@@ -199,8 +278,6 @@ ggplot(df_pred, aes(x = Average_depth, y = Larval_count, color = Predators)) +
   geom_jitter(width = 0.2,
               height = 0.1)
 
-df_pred <- df_clean |> 
-  filter(!is.na(Predators))
 
 mod_pred <- glmmTMB(Predators ~ 
                       log(Area) + 
@@ -232,6 +309,43 @@ AIC(mod_pred, mod_pred2)
 
 car::Anova(mod_pred, type = '3')
 
+vars <- c(
+  "log(Area)",
+  "Average_depth",
+  "Vegetation_cover",
+  "pH",
+  "log(Conductivity)",
+  "Year",
+  "DOY"
+)
+
+# Full model R2
+r2_full <- unname(r2_mcfadden(mod_pred)[["R2"]])
+
+# Calculate drop-one R2
+r2_results <- map_dfr(vars, function(v) {
+  
+  mod_reduced <- update(
+    mod_pred,
+    as.formula(paste(". ~ . -", v))
+  )
+  
+  r2_reduced <- unname(r2_mcfadden(mod_reduced)[["R2"]])
+  
+  tibble(
+    Variable = v,
+    Delta_R2 = r2_full - r2_reduced
+  )
+})
+
+r2_results <- r2_results |>
+  arrange(desc(Delta_R2))
+
+r2_results
+
+#Area 13%
+#DOY 3%
+
 # Simulate residuals
 res <- simulateResiduals(mod_pred, n = 1000)
 
@@ -262,7 +376,7 @@ pred_DOY <- emmeans(
 
 pred_DOY <- as.data.frame(pred_DOY)
 
-ggplot(pred_DOY, aes(x = DOY, y = prob)) +
+pred_doy_plot <- ggplot(pred_DOY, aes(x = DOY, y = prob)) +
   geom_ribbon(
     aes(ymin = asymp.LCL, ymax = asymp.UCL),
     alpha = 0.2,
@@ -278,6 +392,10 @@ ggplot(pred_DOY, aes(x = DOY, y = prob)) +
   ) +
   scale_y_continuous(limits = c(0, 1)) +
   theme_classic()
+
+ggsave(pred_doy_plot, filename = "predator_doy.png",
+       dpi = 300, height = 6, width = 8)
+
 
 pred_area <- emmeans(
   mod_pred,
@@ -295,7 +413,7 @@ pred_area <- emmeans(
 
 pred_area <- as.data.frame(pred_area)
 
-ggplot(pred_area, aes(x = Area, y = prob)) +
+pred_area_pred <- ggplot(pred_area, aes(x = log(Area), y = prob)) +
   geom_ribbon(
     aes(ymin = asymp.LCL, ymax = asymp.UCL),
     alpha = 0.2,
@@ -312,4 +430,24 @@ ggplot(pred_area, aes(x = Area, y = prob)) +
   scale_y_continuous(limits = c(0, 1)) +
   theme_classic()
 
+ggsave(pred_area_pred, filename = "predator_area.png",
+       dpi = 300, height = 6, width = 8)
+
 #Do they spread from large to smaller ponds over time?
+
+df_bin <- df_pred |> 
+  filter(!is.na(Area)) |> 
+  mutate(
+    Area_bin = cut(Area,
+                   breaks = c(0, 5, 10, 100, 1000, Inf),
+                   labels = c("5", "10", "100", "1000", ">1000"),
+                   include.lowest = TRUE
+    )
+  )
+
+explore_pred <- ggplot(df_bin, aes(x = DOY, y = Predators)) +
+  geom_point() +
+  facet_grid(Year ~ Area_bin)
+
+ggsave(explore_pred, filename = "explore_pred.png",
+       dpi = 300, height = 6, width = 8)
